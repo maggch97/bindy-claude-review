@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+
+  claude-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Claude package
+        run: |
+          bash scripts/install-claude.sh 2.1.284 "$RUNNER_TEMP/claude"
+      - name: Check Claude CLI options without model usage
+        env:
+          PYTHONPATH: src
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          from bindy_claude_review.claude import build_command
+          binary = str(Path(os.environ['RUNNER_TEMP']) / 'claude/node_modules/.bin/claude')
+          subprocess.run([binary, '--version'], check=True, timeout=30)
+          for yolo in (False, True):
+              command = build_command(binary, 'claude-opus-5-5', ['git diff:*'], yolo=yolo)
+              subprocess.run(command + ['--help'], check=True, timeout=30)
+          PY
