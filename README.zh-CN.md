@@ -3,7 +3,8 @@
 [English](README.md)
 
 给 **Bindy CI** 用的合并请求代码审查和 `@mention` 回复，底层是官方
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) 命令行工具。
+[Claude Code](https://docs.anthropic.com/en/docs/claude-code) 或 [Codex](https://github.com/openai/codex)
+命令行工具（`provider: codex`，见 [Codex](#codex)）。
 它是 [gitea-claude-review](https://github.com/maggch97/gitea-claude-review) 的 Bindy 原生版本：
 审查行为不变，改用 Bindy 的开放接口，不再走 Gitea 的接口。
 
@@ -63,12 +64,39 @@ jobs:
 Runner 访问不了 GitHub 时，把本仓库镜像到 Bindy，`uses:` 指向镜像即可。
 改了 `trigger_phrase` 时，workflow 里评论事件的 `if` 条件也要一起改。
 
+## Codex
+
+`provider: codex` 改用 Codex 审查（[`examples/workflows/codex.yml`](examples/workflows/codex.yml)）。
+总评论、行级评论、修好的问题收尾、`@mention` 回复、`review_id` 都一样，页脚写 `Codex review`。
+Codex 以只读方式运行 `codex exec`（它自己的沙箱，不审批，不读用户配置、规则和 MCP，关网页搜索），
+必须按严格的 JSON 结构返回，否则任务失败。用 `codex_auth_mode` 选一种登录：
+
+| `codex_auth_mode` | 凭证 | 说明 |
+|---|---|---|
+| `chatgpt`（默认） | `codex_auth_json`：`codex login` 生成的 `auth.json` | ChatGPT 订阅。Codex 约每 8 天刷新一次登录，action 把刷新后的文件写回仓库密钥 |
+| `access-token` | `codex_access_token` | ChatGPT Business / Enterprise 的 Codex 访问令牌，不用写回 |
+| `api-key` | `openai_api_key` | OpenAI API Key，按量计费，不用写回 |
+
+用 ChatGPT 订阅：
+
+1. 在可信的电脑上把 `~/.codex/config.toml` 设成 `cli_auth_credentials_store = "file"`，运行 `codex login`，
+   把 `~/.codex/auth.json` 的内容存成仓库密钥 `CODEX_AUTH_JSON`。
+2. 数字成员的应用令牌加勾 `repos.setSecret`，仓库共享给它时给**可以管理**（设密钥要这个权限）。
+   想让审查令牌更窄，可以另给一个只勾 `repos.setSecret` 的应用令牌作 `codex_secrets_token`。
+3. 用这个密钥的工作流都放进同一个 `concurrency` 组（见示例）：两个任务同时刷新同一份登录，OpenAI 可能让它作废。
+
+Codex 启动前 action 先把现在的值原样写回一次，令牌写不了密钥时在登录轮换前就失败；跑完（失败也算）
+把刷新过的登录写回。登录失效（被吊销、在别处轮换了）时重新 `codex login`、替换密钥。
+固定的自托管 runner 也可以把登录留在磁盘上：`codex_auth_storage: directory` 加 checkout 之外的绝对路径
+`codex_home`（这时密钥只在缺 `auth.json` 时用来初始化，文件锁让任务排队）。订阅登录只用在可信的 runner 上。
+
 ## 参数
 
 完整参数表见 [README.md](README.md#inputs)。常用的：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
+| `provider` | `claude` | 用哪个审查：`claude` 或 `codex` |
 | `bindy_token` | — | 发审查的数字成员的应用令牌，必填 |
 | `model` | Claude Code 默认 | 模型 id 或别名 |
 | `claude_code_version` | `stable` | 建议固定版本（如 `2.1.284`），结果可复现 |
@@ -79,6 +107,10 @@ Runner 访问不了 GitHub 时，把本仓库镜像到 Bindy，`uses:` 指向镜
 | `mention_permission` | `write` | 谁能在评论里 @ 触发：`write`（能编辑仓库的成员）或 `read`（能评论的人） |
 | `wip_policy` | `skip` | 草稿（标题以 `WIP:` 或 `[WIP]` 开头）的合并请求：跳过或让任务失败 |
 | `fail_on` | `none` | 有问题达到该级别时让任务失败，可做合并门禁 |
+| `codex_auth_mode` | `chatgpt` | Codex 的登录：`chatgpt`、`access-token` 或 `api-key` |
+| `codex_auth_json` | — | ChatGPT 登录（`auth.json`），来自 `codex_secret_name` 指的密钥 |
+| `codex_secret_name` | `CODEX_AUTH_JSON` | 刷新过的登录写回的仓库密钥 |
+| `codex_effort` | — | Codex 推理强度：`minimal` / `low` / `medium` / `high` / `xhigh` |
 
 ## 工作方式
 
@@ -113,6 +145,9 @@ Claude 通过官方 `@anthropic-ai/claude-code` npm 包直接安装指定版本�
 最终结果仍经解析后才发到 Bindy，缺少最终 result 事件时直接失败。打印前对环境中的已知凭证和常见
 token 格式脱敏，每条最多 6,000 字符，每行加 `[Claude]` 前缀，防止工具文本被当作 CI 指令。
 
+Codex 的进度只列它的消息、执行的命令和退出码、用量，不打印命令输出；诊断和错误信息在运行结束后才打印，
+运行中刷新出的新登录也会被脱敏。
+
 ## 安全设计
 
 - 模型进程的环境变量采用白名单，不含 `bindy_token` 等密钥。
@@ -121,6 +156,8 @@ token 格式脱敏，每条最多 6,000 字符，每行加 `[Claude]` 前缀，�
 - 合并请求内容视为不可信输入；提示词要求忽略其中的指令。
 - 评论触发需要 `mention_permission`（默认 `write`），不能编辑仓库的成员无法通过评论消耗模型额度。
 - 应用令牌只勾选上面列出的权限。
+- Codex 用临时目录作独立的 `CODEX_HOME`/`HOME`，只拿到选定的那一个凭证；返回结果里带凭证时拒绝发布。
+  勾了 `repos.setSecret` 的令牌能替换这个成员管理的仓库的任何密钥，只给审查工作流用。
 
 ## 开发
 

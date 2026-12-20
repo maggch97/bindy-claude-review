@@ -3,7 +3,8 @@
 [简体中文](README.zh-CN.md)
 
 Pull request review and configurable `@mention` replies for **Bindy CI**, powered
-by the official [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI.
+by the official [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or
+[Codex](https://github.com/openai/codex) CLI (`provider: codex`, see [Codex](#codex)).
 It is the Bindy-native successor of
 [gitea-claude-review](https://github.com/maggch97/gitea-claude-review): the same
 review behaviour, talking to Bindy's open API instead of Gitea's.
@@ -74,10 +75,48 @@ point `uses:` at the mirror.
 Changing `trigger_phrase` requires changing the workflow's comment-event `if`
 condition too.
 
+## Codex
+
+Set `provider: codex` to review with the Codex CLI instead
+([`examples/workflows/codex.yml`](examples/workflows/codex.yml)). Everything else —
+summary, inline findings, fixed findings, `@mention` replies, `review_id` — works the
+same; the footer says `Codex review`. Codex runs `codex exec` read-only (its own
+sandbox, no approval prompts, no user config, rules or MCP servers, web search off)
+and must return JSON matching a strict schema; anything else fails the job. Pick one
+login with `codex_auth_mode`:
+
+| `codex_auth_mode` | Credential | Notes |
+|---|---|---|
+| `chatgpt` (default) | `codex_auth_json`: `auth.json` from `codex login` | ChatGPT subscription. Codex refreshes the login about every 8 days; the action writes the refreshed file back to the repository secret. |
+| `access-token` | `codex_access_token` | ChatGPT Business / Enterprise Codex access token. Nothing to write back. |
+| `api-key` | `openai_api_key` | OpenAI API key, billed per use. Nothing to write back. |
+
+ChatGPT subscription setup:
+
+1. On a trusted computer, set `cli_auth_credentials_store = "file"` in
+   `~/.codex/config.toml`, run `codex login`, and store the contents of
+   `~/.codex/auth.json` as the repository secret `CODEX_AUTH_JSON`.
+2. Add `repos.setSecret` to the digital member's app token, and share the repository
+   with the member as **can manage** (setting secrets needs it). To keep the review
+   token narrower, pass a second app token with only `repos.setSecret` as
+   `codex_secrets_token`.
+3. Use one `concurrency` group (as in the example) for every workflow that uses the
+   secret: two jobs refreshing the same login at once can make OpenAI void it.
+
+Before Codex starts, the action writes the current value back once, so a token that
+cannot write the secret fails the job before the login can rotate. After the run —
+also a failed one — a refreshed login is written back. If the login stops working
+(revoked, or rotated elsewhere), run `codex login` again and replace the secret.
+On a persistent self-hosted runner you can keep the login on disk instead:
+`codex_auth_storage: directory` with an absolute `codex_home` outside the checkout
+(the secret then only seeds a missing `auth.json`; a file lock serializes jobs).
+Use subscription logins only on trusted runners.
+
 ## Inputs
 
 | Input | Default | Description |
 |---|---|---|
+| `provider` | `claude` | Review backend: `claude` or `codex`. |
 | `bindy_token` | — | App token of the digital member that posts the review. Required. |
 | `claude_code_oauth_token` / `anthropic_api_key` | — | Claude credentials (one of them). |
 | `anthropic_base_url` | — | Anthropic-compatible endpoint. |
@@ -85,13 +124,24 @@ condition too.
 | `claude_code_version` | `stable` | Version to install; pin it (e.g. `2.1.284`) for reproducible runs. |
 | `claude_code_executable` | — | Use an existing binary instead of installing. |
 | `claude_yolo` | `false` | Skip permission prompts and omit Claude tool allow/deny lists. Values must be `true` / `false`. |
+| `codex_version` | `0.174.0` | Codex version to install from npm. |
+| `codex_executable` | — | Use an existing Codex binary instead of installing. |
+| `codex_effort` | — | Codex reasoning effort: `minimal` / `low` / `medium` / `high` / `xhigh`. |
+| `codex_yolo` | `false` | Run Codex without its sandbox and approval prompts; trusted isolated runners only. |
+| `codex_auth_mode` | `chatgpt` | `chatgpt`, `access-token` or `api-key` (see [Codex](#codex)). |
+| `codex_auth_json` | — | ChatGPT login (`auth.json`) from the secret named by `codex_secret_name`. |
+| `codex_auth_storage` | `bindy-secret` | Where a refreshed login is kept: `bindy-secret` or `directory`. |
+| `codex_secret_name` | `CODEX_AUTH_JSON` | Repository secret the refreshed login is written back to. |
+| `codex_secrets_token` | `bindy_token` | App token used only for the write-back (`repos.setSecret`). |
+| `codex_home` | — | `directory` storage: absolute directory outside the checkout holding `auth.json`. |
+| `codex_access_token` / `openai_api_key` | — | Credential for `access-token` / `api-key`. |
 | `rules_file` | `.gitea/claude/REVIEW.md` | Review rules read from the checkout; built-in generic rules when missing. |
 | `review_id` | — | Namespace for this review's comment markers. Give each workflow its own id to run several independent reviews on one pull request with one bot member (see below). |
 | `extra_prompt` | — | Extra instructions appended to the rules. |
 | `language` | — | Language of the comments, e.g. `Simplified Chinese`. |
 | `trigger_phrase` | `@claude` | Phrase that triggers a reply in comments. |
 | `mention_permission` | `write` | Who may trigger Claude from a comment: `write` (members who can edit the repository) or `read` (anyone who can comment). |
-| `timeout_minutes` | `30` | Claude Code timeout. |
+| `timeout_minutes` | `30` | Model run timeout. |
 | `allowed_bash` | read-only git | Bash patterns Claude may run. |
 | `inline_comments` | `true` | Post anchored findings as line comments. |
 | `wip_policy` | `skip` | Draft (`WIP:` / `[WIP]` title) pull requests: `skip` or `fail`. |
@@ -173,6 +223,10 @@ workflow command. Tool output can contain repository source; job-log access shou
 match repository access. This is diagnostic logging, not a guarantee of detecting
 arbitrary secrets embedded in source files. Logs are not added to the prompt.
 
+Codex progress lists its messages, the commands it runs with their exit codes, and
+token usage. Command output is never printed. Its diagnostics and error messages are
+printed after the run, so a login refreshed during the run is redacted too.
+
 ## Security notes
 
 - The Claude process receives only `PATH`, `HOME`, locale, proxy, `ANTHROPIC_*`
@@ -186,6 +240,10 @@ arbitrary secrets embedded in source files. Logs are not added to the prompt.
 - Comment triggers require `mention_permission` (default `write`), so members who
   cannot edit the repository cannot spend your model quota.
 - Give the app token only the scopes listed above.
+- Codex gets an isolated `CODEX_HOME`/`HOME` in a temporary directory and only the
+  selected credential. Its result is refused if it contains a credential. A
+  `repos.setSecret` token can replace any secret of the repositories the member
+  manages; keep it to the review workflow.
 
 ## Development
 

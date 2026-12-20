@@ -212,11 +212,11 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(calls, ["POST"])
 
     def test_pull_requests_take_the_event_payload_shape(self):
-        raw = (b'{"id": "pr_7", "number": 7, "title": "T", "description": "D", "state": "open", "draft": false,'
+        raw = (b'{"id": "pr_7", "repoId": "rep_1", "number": 7, "title": "T", "description": "D", "state": "open", "draft": false,'
                b' "source": "feature", "target": "main", "head": "h1", "base": "b1", "url": "https://x/a/pr_7"}')
         bindy, _, _ = self.client([(200, raw)])
         self.assertEqual(bindy.pull(), {
-            "id": "pr_7", "number": 7, "title": "T", "body": "D", "state": "open", "draft": False,
+            "id": "pr_7", "repo_id": "rep_1", "number": 7, "title": "T", "body": "D", "state": "open", "draft": False,
             "html_url": "https://x/a/pr_7", "head": {"ref": "feature", "sha": "h1"}, "base": {"ref": "main", "sha": "b1"},
         })
 

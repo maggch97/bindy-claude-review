@@ -50,3 +50,35 @@ jobs:
               command = build_command(binary, 'claude-opus-5-5', ['git diff:*'], yolo=yolo)
               subprocess.run(command + ['--help'], check=True, timeout=30)
           PY
+
+  codex-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Codex without lifecycle scripts
+        run: npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.174.0
+      - name: Check review CLI options without model usage
+        env:
+          PYTHONPATH: src
+        run: |
+          bin="$(find "$RUNNER_TEMP/codex/node_modules/@openai" -path '*/vendor/*/bin/*' -type f -name codex | head -n 1)"
+          test -n "$bin"
+          python - "$bin" <<'PY'
+          import subprocess, sys, tempfile
+          from pathlib import Path
+          from bindy_claude_review.codex import build_command
+          binary = sys.argv[1]
+          subprocess.run([binary, '--version'], check=True, timeout=30)
+          with tempfile.TemporaryDirectory() as folder:
+              path = Path(folder)
+              for yolo in (False, True):
+                  command = build_command(binary, '', 'high', path / 'schema.json', path / 'result.json', yolo=yolo)
+                  # --help parses both modes without reading a login or calling a model.
+                  subprocess.run(command + ['--help'], check=True, timeout=30)
+          PY

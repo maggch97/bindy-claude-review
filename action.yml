@@ -1,11 +1,15 @@
 name: Bindy Claude Review
-description: Claude Code pull request review and @mention replies for Bindy CI — summary comment, inline findings, no third-party action.
+description: Claude Code or Codex pull request review and @mention replies for Bindy CI — summary comment, inline findings, no third-party action.
 author: maggch97
 branding:
   icon: eye
   color: green
 
 inputs:
+  provider:
+    description: Review backend (claude / codex).
+    required: false
+    default: claude
   bindy_token:
     description: App token of the Bindy digital member that posts the review (see README for the scopes). Never passed to the model.
     required: true
@@ -22,7 +26,7 @@ inputs:
     required: false
     default: ""
   model:
-    description: Model id or alias passed to Claude Code (empty = its default).
+    description: Model id or alias passed to the selected CLI (empty = its default).
     required: false
     default: ""
   claude_code_version:
@@ -37,6 +41,54 @@ inputs:
     description: Skip Claude permission prompts and omit the action's tool allow/deny lists (true / false).
     required: false
     default: "false"
+  codex_version:
+    description: Version of @openai/codex to install (npm must be available on the runner).
+    required: false
+    default: "0.174.0"
+  codex_executable:
+    description: Use an existing Codex binary instead of installing one (must support --ignore-user-config and --ignore-rules).
+    required: false
+    default: ""
+  codex_effort:
+    description: Optional Codex reasoning effort (minimal / low / medium / high / xhigh); the model must support it.
+    required: false
+    default: ""
+  codex_yolo:
+    description: Run Codex without its sandbox or approval prompts (true / false). Enable only on a trusted isolated runner.
+    required: false
+    default: "false"
+  codex_auth_mode:
+    description: Codex authentication (chatgpt / api-key / access-token). Never switches to another mode on its own.
+    required: false
+    default: chatgpt
+  codex_auth_json:
+    description: ChatGPT login (auth.json from codex login), from the repository secret named by codex_secret_name. Refreshed logins are written back to that secret.
+    required: false
+    default: ""
+  codex_auth_storage:
+    description: Where a refreshed ChatGPT login is kept (bindy-secret / directory). directory is for a persistent self-hosted runner and needs codex_home.
+    required: false
+    default: bindy-secret
+  codex_secret_name:
+    description: Repository secret holding the ChatGPT login; must be the secret passed to codex_auth_json.
+    required: false
+    default: CODEX_AUTH_JSON
+  codex_secrets_token:
+    description: Optional app token used only to write the login back (needs repos.setSecret). Empty = bindy_token.
+    required: false
+    default: ""
+  codex_home:
+    description: For directory storage only, an absolute persistent directory outside the checkout holding auth.json.
+    required: false
+    default: ""
+  openai_api_key:
+    description: OpenAI API key, only for codex_auth_mode api-key (billed separately from subscriptions).
+    required: false
+    default: ""
+  codex_access_token:
+    description: ChatGPT Business / Enterprise Codex access token, only for codex_auth_mode access-token.
+    required: false
+    default: ""
   rules_file:
     description: Repository-relative file with review rules (your REVIEW.md). Missing file = built-in generic rules.
     required: false
@@ -62,7 +114,7 @@ inputs:
     required: false
     default: write
   timeout_minutes:
-    description: Timeout of the Claude Code run in minutes.
+    description: Timeout of the model run in minutes (includes waiting for the Codex login lock in directory storage).
     required: false
     default: "30"
   allowed_bash:
@@ -99,6 +151,7 @@ runs:
   steps:
     - name: Install Claude Code
       id: claude
+      if: inputs.provider != 'codex'
       shell: bash
       env:
         CLAUDE_VERSION: ${{ inputs.claude_code_version }}
@@ -128,7 +181,30 @@ runs:
         bin="$prefix/node_modules/.bin/claude"
         echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
-    - name: Review with Claude
+    - name: Install Codex
+      id: codex
+      if: inputs.provider == 'codex'
+      shell: bash
+      env:
+        CODEX_VERSION: ${{ inputs.codex_version }}
+        CODEX_EXECUTABLE: ${{ inputs.codex_executable }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CODEX_EXECUTABLE" ]; then
+          bin="$CODEX_EXECUTABLE"
+        else
+          command -v npm >/dev/null || { echo "::error::Codex installation requires npm on the runner."; exit 1; }
+          prefix="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/bcr-codex-cli.XXXXXX")"
+          npm install --prefix "$prefix" --no-audit --no-fund --ignore-scripts "@openai/codex@$CODEX_VERSION"
+          # The native binary npm downloaded for this platform: the .bin shim needs a shell
+          # (Windows cannot start it) and Node at run time.
+          bin="$(find "$prefix/node_modules/@openai" -path '*/vendor/*/bin/*' -type f \( -name codex -o -name codex.exe \) | head -n 1)"
+          [ -n "$bin" ] || bin="$prefix/node_modules/.bin/codex"
+        fi
+        "$bin" --version
+        echo "bin=$bin" >> "$GITHUB_OUTPUT"
+
+    - name: Review
       shell: bash
       env:
         PYTHONPATH: ${{ github.action_path }}/src
@@ -137,6 +213,18 @@ runs:
         BCR_SERVER_URL: ${{ inputs.server_url }}
         BCR_CLAUDE_BIN: ${{ steps.claude.outputs.bin }}
         BCR_CLAUDE_YOLO: ${{ inputs.claude_yolo }}
+        BCR_PROVIDER: ${{ inputs.provider }}
+        BCR_CODEX_BIN: ${{ steps.codex.outputs.bin }}
+        BCR_CODEX_EFFORT: ${{ inputs.codex_effort }}
+        BCR_CODEX_YOLO: ${{ inputs.codex_yolo }}
+        BCR_CODEX_AUTH_MODE: ${{ inputs.codex_auth_mode }}
+        BCR_CODEX_AUTH_JSON: ${{ inputs.codex_auth_json }}
+        BCR_CODEX_AUTH_STORAGE: ${{ inputs.codex_auth_storage }}
+        BCR_CODEX_SECRET_NAME: ${{ inputs.codex_secret_name }}
+        BCR_CODEX_SECRETS_TOKEN: ${{ inputs.codex_secrets_token }}
+        BCR_CODEX_HOME: ${{ inputs.codex_home }}
+        BCR_OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        BCR_CODEX_ACCESS_TOKEN: ${{ inputs.codex_access_token }}
         BCR_MODEL: ${{ inputs.model }}
         BCR_RULES_FILE: ${{ inputs.rules_file }}
         BCR_REVIEW_ID: ${{ inputs.review_id }}

@@ -5,18 +5,20 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import claude, prompts, publish
+from . import claude, codex, prompts, publish
 from .bindy import Bindy, HeadMoved
 from .diff import changed_files, parse_unified_diff
 
 WORK_DIR = ".bindy-claude-review"
-REVIEWER = "Claude"
+PROVIDERS = ("claude", "codex")
+SECRET_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Bindy has no permission API for workflows; the comment event says whether the
 # commenter can edit the repository (author_association COLLABORATOR) or not.
 PERMISSION_RANK = {"none": 0, "read": 1, "write": 2}
@@ -48,6 +50,25 @@ class Config:
     # Kept for existing callers; execution failures always fail the job.
     fail_on_error: bool = True
     show_cost: bool = False
+    provider: str = "claude"
+    codex_bin: str = "codex"
+    codex_effort: str = ""
+    codex_yolo: bool = False
+    codex_auth_mode: str = "chatgpt"
+    codex_home: str = ""
+    codex_auth_json: str = ""
+    codex_auth_storage: str = "bindy-secret"
+    codex_secret_name: str = "CODEX_AUTH_JSON"
+    # App token used only for the secret write-back; empty = bindy_token.
+    codex_secrets_token: str = ""
+    openai_api_key: str = ""
+    codex_access_token: str = ""
+    # Repository the secret lives in: the pull request's repository (event or API).
+    repository_id: str = ""
+
+    @property
+    def reviewer(self) -> str:
+        return "Codex" if self.provider == "codex" else "Claude"
 
 
 def _bool(value: str, default: bool) -> bool:
@@ -62,6 +83,15 @@ def _yolo(value: str, name: str) -> bool:
     if normalized not in ("", "true", "false"):
         raise ValueError(f"{name} must be true or false")
     return normalized == "true"
+
+
+def repository_id(env: dict[str, str], event: dict) -> str:
+    """Bindy CI sets GITHUB_REPOSITORY to git/<repository id>; the event names it too."""
+    name = str((event.get("repository") or {}).get("name") or "")
+    if name:
+        return name
+    owner, _, repo = env.get("GITHUB_REPOSITORY", "").partition("/")
+    return repo if owner == "git" else ""
 
 
 def load_config(env: dict[str, str] | None = None) -> Config:
@@ -92,6 +122,19 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         fail_on=(get("FAIL_ON") or "none").lower(),
         fail_on_error=_bool(get("FAIL_ON_ERROR"), True),
         show_cost=_bool(get("SHOW_COST"), False),
+        provider=(get("PROVIDER") or "claude").lower(),
+        codex_bin=get("CODEX_BIN") or "codex",
+        codex_effort=get("CODEX_EFFORT").lower(),
+        codex_yolo=_yolo(get("CODEX_YOLO"), "codex_yolo"),
+        codex_auth_mode=(get("CODEX_AUTH_MODE") or "chatgpt").lower(),
+        codex_home=get("CODEX_HOME"),
+        codex_auth_json=get("CODEX_AUTH_JSON"),
+        codex_auth_storage=(get("CODEX_AUTH_STORAGE") or "bindy-secret").lower(),
+        codex_secret_name=get("CODEX_SECRET_NAME") or "CODEX_AUTH_JSON",
+        codex_secrets_token=get("CODEX_SECRETS_TOKEN"),
+        openai_api_key=get("OPENAI_API_KEY"),
+        codex_access_token=get("CODEX_ACCESS_TOKEN"),
+        repository_id=repository_id(env, event),
     )
 
 
@@ -171,13 +214,43 @@ def write_diff(cfg: Config, number: int, diff_text: str) -> str:
     return rel
 
 
+def secret_writer(cfg: Config):
+    """Persist a refreshed ChatGPT login to the repository secret (login kept in a Bindy secret)."""
+    if cfg.codex_auth_mode != "chatgpt" or cfg.codex_auth_storage != "bindy-secret":
+        return None
+    if not SECRET_NAME_RE.fullmatch(cfg.codex_secret_name) or cfg.codex_secret_name.upper().startswith(("GITHUB_", "GITEA_")):
+        raise ValueError("codex_secret_name must use letters, digits and _, not starting with GITHUB_ or GITEA_")
+    if not cfg.repository_id:
+        raise ValueError("Could not determine the Bindy repository id for the Codex secret write-back")
+    if not cfg.server_url.startswith("https://"):
+        raise ValueError("Codex secret write-back requires an HTTPS Bindy server")
+    codex.read_auth(cfg.codex_auth_json)
+    client = Bindy(cfg.server_url, cfg.codex_secrets_token or cfg.bindy_token, "")
+    # Prove the token can write the secret before the CLI can rotate the login:
+    # a refresh that cannot be saved voids the only valid refresh token.
+    client.set_repo_secret(cfg.repository_id, cfg.codex_secret_name, cfg.codex_auth_json)
+    return lambda value: client.set_repo_secret(cfg.repository_id, cfg.codex_secret_name, value)
+
+
 def run_model(cfg: Config, prompt: str) -> claude.ClaudeAnswer:
     started = time.monotonic()
-    cmd = claude.build_command(cfg.claude_bin, cfg.model, cfg.allowed_bash, yolo=cfg.claude_yolo)
-    mode = "YOLO" if cfg.claude_yolo else "read-only"
-    log(f"Running Claude Code ({cfg.model or 'default model'}, no turn limit, mode: {mode})")
-    answer = claude.run_claude(prompt, cmd, cfg.workspace, cfg.timeout_minutes * 60)
-    log(f"{REVIEWER} finished in {time.monotonic() - started:.0f}s with {len(answer.findings)} finding(s)")
+    if cfg.provider == "codex":
+        mode = "YOLO" if cfg.codex_yolo else "read-only"
+        log(f"Running Codex ({cfg.model or 'default model'}, auth: {cfg.codex_auth_mode}, mode: {mode})")
+        # Codex enforces JSON Schema directly; sentinel lines are Claude's contract.
+        prompt = prompt.replace(prompts.OUTPUT_CONTRACT, prompts.CODEX_OUTPUT_CONTRACT)
+        answer = codex.run_codex(
+            prompt, cfg.codex_bin, cfg.model, cfg.codex_effort, cfg.workspace, cfg.timeout_minutes * 60,
+            auth_mode=cfg.codex_auth_mode, account_home=cfg.codex_home, auth_json=cfg.codex_auth_json,
+            api_key=cfg.openai_api_key, access_token=cfg.codex_access_token,
+            auth_storage=cfg.codex_auth_storage, persist_auth=secret_writer(cfg), yolo=cfg.codex_yolo,
+        )
+    else:
+        cmd = claude.build_command(cfg.claude_bin, cfg.model, cfg.allowed_bash, yolo=cfg.claude_yolo)
+        mode = "YOLO" if cfg.claude_yolo else "read-only"
+        log(f"Running Claude Code ({cfg.model or 'default model'}, no turn limit, mode: {mode})")
+        answer = claude.run_claude(prompt, cmd, cfg.workspace, cfg.timeout_minutes * 60)
+    log(f"{cfg.reviewer} finished in {time.monotonic() - started:.0f}s with {len(answer.findings)} finding(s)")
     if not answer.structured:
         annotate("warning", "Claude did not return the JSON block; posting its text as the summary.")
     return answer
@@ -188,7 +261,7 @@ def gate(cfg: Config, answer: claude.ClaudeAnswer) -> int:
         return 0
     worst = max((SEVERITY_RANK.get(f.severity, 0) for f in answer.findings), default=0)
     if worst >= SEVERITY_RANK[cfg.fail_on]:
-        annotate("error", f"{REVIEWER} review reported a finding at or above '{cfg.fail_on}'.")
+        annotate("error", f"{cfg.reviewer} review reported a finding at or above '{cfg.fail_on}'.")
         return 1
     return 0
 
@@ -206,6 +279,7 @@ def review_pull(cfg: Config, bindy: Bindy, event_sha: str = "") -> int:
         log("Draft / WIP pull request: review skipped.")
         return 0
     head_sha = (pr.get("head") or {}).get("sha", "")
+    cfg.repository_id = pr.get("repo_id") or cfg.repository_id
     # Review only the commit this run was triggered for. If the branch moved on,
     # the run for the newer push reviews it; two runs never review one commit.
     if event_sha and head_sha and event_sha != head_sha:
@@ -237,7 +311,7 @@ def review_pull(cfg: Config, bindy: Bindy, event_sha: str = "") -> int:
     try:
         stats = publish.publish_review(
             bindy, head_sha, bot_id, answer, parse_unified_diff(diff_text),
-            publish.Footer(head_sha, cfg.model, answer.cost_usd, answer.turns, cfg.show_cost, REVIEWER),
+            publish.Footer(head_sha, cfg.model, answer.cost_usd, answer.turns, cfg.show_cost, cfg.reviewer),
             posted, inline=cfg.inline_comments, markers=markers,
         )
     except HeadMoved:
@@ -261,12 +335,13 @@ def reply_mention(cfg: Config, bindy: Bindy) -> int:
         return 0
     permission = "write" if comment.get("author_association") == "COLLABORATOR" else "read"
     if PERMISSION_RANK[permission] < PERMISSION_RANK.get(cfg.mention_permission, 2):
-        log(f"{author} has '{permission}' permission; '{cfg.mention_permission}' is required to trigger {REVIEWER}.")
+        log(f"{author} has '{permission}' permission; '{cfg.mention_permission}' is required to trigger {cfg.reviewer}.")
         return 0
 
     pr = bindy.pull()
     number = pr.get("number")
     head_sha = (pr.get("head") or {}).get("sha", "")
+    cfg.repository_id = pr.get("repo_id") or cfg.repository_id
     checkout_pull_head(cfg.workspace, pr, cfg.bindy_token)
     diff_text = fetch_diff(bindy)
     diff_file = write_diff(cfg, number, diff_text)
@@ -284,14 +359,14 @@ def reply_mention(cfg: Config, bindy: Bindy) -> int:
 
     anchored, loose = publish.split_anchorable(answer.findings, lines) if cfg.inline_comments else ([], list(answer.findings))
     quote = "\n".join("> " + line for line in body.strip().splitlines()[:6])
-    footer = publish.Footer(head_sha, cfg.model, answer.cost_usd, answer.turns, cfg.show_cost, REVIEWER)
+    footer = publish.Footer(head_sha, cfg.model, answer.cost_usd, answer.turns, cfg.show_cost, cfg.reviewer)
     text = markers.reply + "\n" + f"{quote}\n\n@{author} {answer.summary}".strip() + publish.loose_section(loose) + publish.footer_text(footer)
     bindy.create_comment(text)
     if anchored:
         already = publish.suppressed(publish.posted_findings(bindy, bot_id, markers))
         try:
             publish.post_inline(bindy, head_sha, anchored, already,
-                                REVIEWER + ": {count} inline finding(s) for @" + author + ".", markers)
+                                cfg.reviewer + ": {count} inline finding(s) for @" + author + ".", markers)
         except HeadMoved:
             log(f"Pull request moved on from {head_sha[:12]}; inline findings of the reply not posted.")
     return 0
@@ -328,6 +403,20 @@ def main() -> int:
     if cfg.review_id and not publish.REVIEW_ID_RE.fullmatch(cfg.review_id):
         annotate("error", f"review_id {cfg.review_id!r} is invalid: use 1-32 lowercase letters, digits, - or _.")
         return 1
+    if cfg.provider not in PROVIDERS:
+        annotate("error", f"provider {cfg.provider!r} is invalid: use claude or codex.")
+        return 1
+    if cfg.provider == "codex":
+        try:
+            if cfg.codex_effort not in codex.EFFORTS:
+                raise ValueError("codex_effort must be minimal, low, medium, high or xhigh")
+            codex.validate_auth(cfg.codex_auth_mode, account_home=cfg.codex_home, auth_json=cfg.codex_auth_json,
+                                api_key=cfg.openai_api_key, access_token=cfg.codex_access_token,
+                                auth_storage=cfg.codex_auth_storage, cwd=cfg.workspace,
+                                persist=cfg.codex_auth_mode == "chatgpt" and cfg.codex_auth_storage == "bindy-secret")
+        except ValueError as error:
+            annotate("error", f"Codex settings are invalid: {error}")
+            return 1
     if cfg.mention_permission not in ("read", "write"):
         annotate("error", f"mention_permission {cfg.mention_permission!r} is invalid: use read or write.")
         return 1
@@ -344,7 +433,7 @@ def main() -> int:
     except Exception as error:  # noqa: BLE001 - surface every failure as one annotation
         # An incomplete review cannot be a successful check, even with the legacy
         # fail_on_error=false input. Finding severity is controlled by fail_on.
-        annotate("error", f"{REVIEWER} review failed: {error}")
+        annotate("error", f"{cfg.reviewer} review failed: {error}")
         return 1
 
 

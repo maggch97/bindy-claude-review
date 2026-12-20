@@ -1,0 +1,49 @@
+# .gitea/workflows/codex.yml — Codex review with a ChatGPT subscription.
+# Repository secrets: BINDY_REVIEW_TOKEN (app token of the digital member, with the
+# pull request ops and repos.setSecret; the member must manage the repository) and
+# CODEX_AUTH_JSON (auth.json from `codex login`). Codex refreshes the login about every
+# 8 days and the action writes the new one back to CODEX_AUTH_JSON.
+name: Codex
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+# One login, one job at a time: two jobs refreshing the same login at once can make
+# OpenAI void it (then run `codex login` again and replace the secret). Use one group
+# for every workflow that uses this secret, and never cancel a running job.
+concurrency:
+  group: codex-login
+  cancel-in-progress: false
+
+jobs:
+  codex:
+    # Replace Codex with the name of your digital member: its replies quote the question.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (contains(github.event.comment.body, '@codex') && github.event.comment.user.login != 'Codex')
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: https://github.com/maggch97/bindy-claude-review@v0
+        with:
+          provider: codex
+          bindy_token: ${{ secrets.BINDY_REVIEW_TOKEN }}
+          codex_auth_json: ${{ secrets.CODEX_AUTH_JSON }}
+          # Or, without write-back:
+          # codex_auth_mode: access-token
+          # codex_access_token: ${{ secrets.CODEX_ACCESS_TOKEN }}   # ChatGPT Business / Enterprise
+          # codex_auth_mode: api-key
+          # openai_api_key: ${{ secrets.OPENAI_API_KEY }}           # billed by OpenAI per use
+          trigger_phrase: '@codex'
+          # model: gpt-6.3-astra
+          # codex_effort: high
+          # language: Simplified Chinese
+          timeout_minutes: '60'

@@ -59,6 +59,7 @@ def normalize_pull(data: dict[str, Any]) -> dict[str, Any]:
     """
     return {
         "id": data.get("id", ""),
+        "repo_id": data.get("repoId") or "",
         "number": data.get("number"),
         "title": data.get("title") or "",
         "body": data.get("description") or "",
@@ -164,3 +165,18 @@ class Bindy:
             if error.status != 409:
                 raise
             raise HeadMoved(str(error)) from None
+
+    def set_repo_secret(self, repo_id: str, name: str, value: str) -> None:
+        """Create or replace a repository secret (open API repos.setSecret; the member must manage the repository).
+
+        Write-only: Bindy has no API to read a secret back. The error never echoes the
+        response body, which could quote the value.
+        """
+        path = f"/repositories/{urllib.parse.quote(repo_id, safe='')}/secrets/{urllib.parse.quote(name, safe='')}"
+        try:
+            self._request("PUT", path, {"value": value})
+        except BindyError as error:
+            raise RuntimeError(
+                f"Codex secret write-back failed (HTTP {error.status}); the token needs repos.setSecret and the member "
+                "must manage the repository. Stop jobs using this login and reseed it with codex login"
+            ) from None

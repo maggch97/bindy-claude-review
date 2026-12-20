@@ -36,6 +36,21 @@ Answer format (strict):
   list when there is nothing to report.
 """
 
+# Same business fields as the Claude block, enforced by Codex's output schema.
+CODEX_OUTPUT_CONTRACT = """\
+Return only the JSON object required by the output schema, without Markdown fences
+or sentinel lines. The summary is Markdown for people; findings become inline
+comments. Every finding must point to code verified in this checkout, with a
+repository-relative path, side new/old, severity blocker/high/medium/low, title
+and body. Use a positive line number for a code location, or line 0 explicitly for
+a file-level design finding with no single responsible line. Line 0 findings stay
+in the summary and never become inline comments; do not invent a code location.
+Use empty findings when nothing is found.
+The resolved array contains only ids (the id strings given above) of earlier
+findings verified fixed in the current code, each with a non-empty note;
+otherwise return an empty array.
+"""
+
 GROUND_RULES = """\
 Ground rules:
 - Your task in CI is review only. Do not edit repository files, push, or call

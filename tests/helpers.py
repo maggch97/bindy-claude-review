@@ -58,6 +58,9 @@ class FakeBindy:
         self.calls: list[tuple[str, str, object]] = []
         self.page_size = page_size  # small, so paging through comments is always exercised
         self.next_id = 0x100
+        self.tokens = {"secret-token"}
+        self.secret_writes: list[tuple[str, str, str, str]] = []  # (token, repo, name, value)
+        self.secret_status = 204
 
     def add_comment(self, author: dict, body: str, **extra) -> dict:
         self.next_id += 1
@@ -76,7 +79,8 @@ class FakeBindy:
         return [c for c in self.comments if not c.get("anchor")]
 
     def transport(self, method: str, url: str, headers: dict, data: bytes | None):
-        assert headers["Authorization"] == "Bearer secret-token"
+        token = headers["Authorization"].removeprefix("Bearer ")
+        assert token in self.tokens, headers["Authorization"]
         path = url.split("/api/v1", 1)[1]
         body = json.loads(data) if data else None
         self.calls.append((method, path, body))
@@ -84,6 +88,14 @@ class FakeBindy:
         params = dict(part.split("=", 1) for part in query.split("&") if part)
         if p == "/me" and method == "GET":
             return 200, json.dumps(self.bot).encode()
+        m = re.fullmatch(r"/repositories/([^/]+)/secrets/([^/]+)", p)
+        if m and method == "PUT":
+            assert set(body) == {"value"}, body
+            if self.secret_status != 204:
+                # Echo the value like a careless server would: the client must not print it.
+                return error(self.secret_status, "forbidden", "cannot set " + body["value"])
+            self.secret_writes.append((token, m.group(1), m.group(2), body["value"]))
+            return 204, b""
         m = re.fullmatch(r"/pulls/([^/]+)(/.*)?", p)
         if not m or m.group(1) != PULL_ID:
             return error(404, "not_found", "No such pull request")
@@ -135,5 +147,5 @@ class FakeBindy:
             return 201, json.dumps({"review": review, "comments": posted}).encode()
         return error(404, "not_found", f"no route {method} {path}")
 
-    def client(self, pull_id: str = PULL_ID) -> Bindy:
-        return Bindy("https://bindy.example.com", "secret-token", pull_id, transport=self.transport)
+    def client(self, pull_id: str = PULL_ID, token: str = "secret-token") -> Bindy:
+        return Bindy("https://bindy.example.com", token, pull_id, transport=self.transport)
