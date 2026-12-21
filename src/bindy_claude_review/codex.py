@@ -32,6 +32,7 @@ def _object(properties: dict) -> dict:
 
 
 REVIEW_SCHEMA = _object({
+    "status": {"type": "string", "enum": ["completed", "blocked"]},
     "summary": {"type": "string", "minLength": 1},
     "findings": {"type": "array", "items": _object({
         "path": {"type": "string", "minLength": 1},
@@ -91,6 +92,8 @@ def parse_answer(text: str) -> ClaudeAnswer:
     except json.JSONDecodeError:
         raise ValueError("Codex returned invalid review JSON") from None
     _validate(data, REVIEW_SCHEMA, "review")
+    if data["status"] == "blocked":
+        raise ValueError("Codex could not complete the review; see the redacted progress log")
     findings = []
     for item in data["findings"]:
         path = PurePosixPath(item["path"])

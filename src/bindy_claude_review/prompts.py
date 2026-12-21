@@ -36,8 +36,11 @@ Answer format (strict):
   list when there is nothing to report.
 """
 
-# Same business fields as the Claude block, enforced by Codex's output schema.
+# A blocked review must be distinguishable from a completed review with no findings.
 CODEX_OUTPUT_CONTRACT = """\
+Set status to "completed" only if you completed the requested work. If you cannot
+inspect the diff or lack essential evidence, set status to "blocked" and explain
+why in the summary. Missing optional checks such as builds are validation limits.
 Return only the JSON object required by the output schema, without Markdown fences
 or sentinel lines. The summary is Markdown for people; findings become inline
 comments. Every finding must point to code verified in this checkout, with a

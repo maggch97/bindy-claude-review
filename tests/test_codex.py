@@ -22,7 +22,7 @@ from bindy_claude_review.claude import Finding, Resolution
 from test_flows import comment_event, config, pull_event
 
 RESULT = {
-    "summary": "未发现需要阻塞合并的问题",
+    "status": "completed", "summary": "未发现需要阻塞合并的问题",
     "findings": [{"path": "src/app.py", "line": 3, "side": "new", "severity": "high",
                   "title": "Wrong value", "body": "Use the correct value."}],
     "resolved": [{"id": "dsp_0123", "note": "The value is corrected."}],
@@ -84,7 +84,18 @@ class CodexContractTest(unittest.TestCase):
         self.assertIn("`src/app.py`", text)
         self.assertNotIn("src/app.py:0", text)
         self.assertEqual(main.gate(cfg, codex.parse_answer(json.dumps({
-            "summary": "Design approved.", "findings": [], "resolved": []}))), 0)
+            "status": "completed", "summary": "Design approved.", "findings": [], "resolved": []}))), 0)
+
+    def test_blocked_is_not_a_clean_review(self):
+        with self.assertRaisesRegex(ValueError, "could not complete"):
+            codex.parse_answer(json.dumps(dict(RESULT, status="blocked", findings=[], resolved=[])))
+        for status in ("", "unknown"):
+            with self.assertRaises(ValueError):
+                codex.parse_answer(json.dumps(dict(RESULT, status=status)))
+        missing = dict(RESULT)
+        del missing["status"]
+        with self.assertRaises(ValueError):
+            codex.parse_answer(json.dumps(missing))
 
     def test_auth_never_fabricates_missing_tokens(self):
         for value in ({}, {"auth_mode": "api-key"}, {"auth_mode": "chatgpt", "tokens": {}}, []):
