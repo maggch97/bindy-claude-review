@@ -82,7 +82,8 @@ Set `provider: codex` to review with the Codex CLI instead
 summary, inline findings, fixed findings, `@mention` replies, `review_id` — works the
 same; the footer says `Codex review`. Codex runs `codex exec` read-only (its own
 sandbox, no approval prompts, no user config, rules or MCP servers, web search off)
-and must return JSON matching a strict schema; anything else fails the job. Pick one
+and must return JSON matching a strict schema. A blocked review fails the job even
+when there are no findings. Pick one
 login with `codex_auth_mode`:
 
 | `codex_auth_mode` | Credential | Notes |

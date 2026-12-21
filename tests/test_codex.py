@@ -22,7 +22,7 @@ from bindy_claude_review.claude import Finding, Resolution
 from test_flows import comment_event, config, pull_event
 
 RESULT = {
-    "summary": "未发现需要阻塞合并的问题",
+    "status": "completed", "summary": "未发现需要阻塞合并的问题",
     "findings": [{"path": "src/app.py", "line": 3, "side": "new", "severity": "high",
                   "title": "Wrong value", "body": "Use the correct value."}],
     "resolved": [{"id": "dsp_0123", "note": "The value is corrected."}],
@@ -84,7 +84,18 @@ class CodexContractTest(unittest.TestCase):
         self.assertIn("`src/app.py`", text)
         self.assertNotIn("src/app.py:0", text)
         self.assertEqual(main.gate(cfg, codex.parse_answer(json.dumps({
-            "summary": "Design approved.", "findings": [], "resolved": []}))), 0)
+            "status": "completed", "summary": "Design approved.", "findings": [], "resolved": []}))), 0)
+
+    def test_blocked_is_not_a_clean_review(self):
+        with self.assertRaisesRegex(ValueError, "could not complete"):
+            codex.parse_answer(json.dumps(dict(RESULT, status="blocked", findings=[], resolved=[])))
+        for status in ("", "unknown"):
+            with self.assertRaises(ValueError):
+                codex.parse_answer(json.dumps(dict(RESULT, status=status)))
+        missing = dict(RESULT)
+        del missing["status"]
+        with self.assertRaises(ValueError):
+            codex.parse_answer(json.dumps(missing))
 
     def test_auth_never_fabricates_missing_tokens(self):
         for value in ({}, {"auth_mode": "api-key"}, {"auth_mode": "chatgpt", "tokens": {}}, []):
@@ -219,6 +230,10 @@ event({'type': 'item.completed', 'item': {'type': 'command_execution', 'command'
        'aggregated_output': 'OUTPUT-NEVER-LOGGED', 'exit_code': 0}})
 if mode in ('refresh', 'refresh-fail'):
     auth = json.loads((home / 'auth.json').read_text())
+    if 'extra' in auth['tokens']:
+        event({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'old fixture-nested-old'}})
+        auth['tokens']['extra']['items'][0] = 'fixture-nested-new'
+        print('new fixture-nested-new', file=sys.stderr)
     auth['tokens']['refresh_token'] = 'fixture-rotated-secret'
     auth['last_refresh'] = 'new'
     (home / 'auth.json').write_text(json.dumps(auth))
@@ -308,6 +323,21 @@ class CodexProcessTest(unittest.TestCase):
             self.assertFalse(self.home.exists())
             self.run_cli(auth_mode="chatgpt", auth_json=stored[0], persist_auth=stored.append)
             self.assertEqual(len(stored), 1, "Unchanged auth does not need another write-back")
+
+    def test_nested_token_values_are_redacted_before_and_after_refresh(self):
+        auth = copy.deepcopy(AUTH)
+        auth["tokens"]["extra"] = {"items": ["fixture-nested-old", None, 42, False], "plan": "pro"}
+        stored = []
+        options = dict(auth_mode="chatgpt", auth_json=json.dumps(auth), persist_auth=stored.append)
+        self.run_cli(mode="refresh", result=dict(RESULT, summary="No problems found"), **options)
+        self.assertIn("[Codex] status: thread.started", self.output)
+        self.assertIn("old [REDACTED]", self.output)
+        self.assertIn("new [REDACTED]", self.output)
+        self.assertNotIn("fixture-nested", self.output)
+        self.assertEqual(json.loads(stored[0])["tokens"]["extra"]["items"], ["fixture-nested-new", None, 42, False])
+        for token in ("fixture-nested-old", "fixture-nested-new"):
+            with self.assertRaisesRegex(ValueError, "contained credentials"):
+                self.run_cli(mode="refresh", result=dict(RESULT, summary=token), **options)
 
     def test_secret_write_failure_cannot_publish_a_successful_review(self):
         with self.assertRaisesRegex(RuntimeError, "write-back failed"):

@@ -69,7 +69,7 @@ Runner 访问不了 GitHub 时，把本仓库镜像到 Bindy，`uses:` 指向镜
 `provider: codex` 改用 Codex 审查（[`examples/workflows/codex.yml`](examples/workflows/codex.yml)）。
 总评论、行级评论、修好的问题收尾、`@mention` 回复、`review_id` 都一样，页脚写 `Codex review`。
 Codex 以只读方式运行 `codex exec`（它自己的沙箱，不审批，不读用户配置、规则和 MCP，关网页搜索），
-必须按严格的 JSON 结构返回，否则任务失败。用 `codex_auth_mode` 选一种登录：
+必须按严格的 JSON 结构返回。审查受阻时，即使没有发现问题，任务也会失败。用 `codex_auth_mode` 选一种登录：
 
 | `codex_auth_mode` | 凭证 | 说明 |
 |---|---|---|

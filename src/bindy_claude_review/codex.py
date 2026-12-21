@@ -32,6 +32,7 @@ def _object(properties: dict) -> dict:
 
 
 REVIEW_SCHEMA = _object({
+    "status": {"type": "string", "enum": ["completed", "blocked"]},
     "summary": {"type": "string", "minLength": 1},
     "findings": {"type": "array", "items": _object({
         "path": {"type": "string", "minLength": 1},
@@ -91,6 +92,8 @@ def parse_answer(text: str) -> ClaudeAnswer:
     except json.JSONDecodeError:
         raise ValueError("Codex returned invalid review JSON") from None
     _validate(data, REVIEW_SCHEMA, "review")
+    if data["status"] == "blocked":
+        raise ValueError("Codex could not complete the review; see the redacted progress log")
     findings = []
     for item in data["findings"]:
         path = PurePosixPath(item["path"])
@@ -137,12 +140,30 @@ def read_auth(text: str) -> dict:
     return auth
 
 
+def _token_secrets(tokens: dict) -> list[str]:
+    # Codex can store structured metadata alongside the required token strings.
+    # Keep containers out of the redactor, but still protect nested credentials.
+    # Preserve every direct token. For nested metadata use the existing eight-character
+    # cutoff so short labels such as "pro" cannot block an unrelated review.
+    secrets = [v for v in tokens.values() if isinstance(v, str) and v]
+    pending = [v for v in tokens.values() if isinstance(v, (dict, list))]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and len(value) >= 8:
+            secrets.append(value)
+    return secrets
+
+
 def _auth_secrets(text: str) -> list[str]:
     try:
         tokens = json.loads(text).get("tokens") or {}
     except (ValueError, AttributeError):
         return []
-    return [v for v in tokens.values() if isinstance(v, str) and len(v) >= 8]
+    return _token_secrets(tokens) if isinstance(tokens, dict) else []
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -318,7 +339,7 @@ def run_codex(prompt: str, binary: str, model: str, effort: str, cwd: str, timeo
         try:
             if auth_mode == "chatgpt":
                 with _account_source(auth_storage, account_home, auth_json, persist_auth, deadline) as (current, save):
-                    secrets.extend(read_auth(current)["tokens"].values())
+                    secrets.extend(_token_secrets(read_auth(current)["tokens"]))
                     log.secrets.extend(secrets)
                     auth_path = run_home / "auth.json"
                     _atomic_write(auth_path, current)
