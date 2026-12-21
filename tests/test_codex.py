@@ -219,6 +219,10 @@ event({'type': 'item.completed', 'item': {'type': 'command_execution', 'command'
        'aggregated_output': 'OUTPUT-NEVER-LOGGED', 'exit_code': 0}})
 if mode in ('refresh', 'refresh-fail'):
     auth = json.loads((home / 'auth.json').read_text())
+    if 'extra' in auth['tokens']:
+        event({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'old fixture-nested-old'}})
+        auth['tokens']['extra']['items'][0] = 'fixture-nested-new'
+        print('new fixture-nested-new', file=sys.stderr)
     auth['tokens']['refresh_token'] = 'fixture-rotated-secret'
     auth['last_refresh'] = 'new'
     (home / 'auth.json').write_text(json.dumps(auth))
@@ -308,6 +312,21 @@ class CodexProcessTest(unittest.TestCase):
             self.assertFalse(self.home.exists())
             self.run_cli(auth_mode="chatgpt", auth_json=stored[0], persist_auth=stored.append)
             self.assertEqual(len(stored), 1, "Unchanged auth does not need another write-back")
+
+    def test_nested_token_values_are_redacted_before_and_after_refresh(self):
+        auth = copy.deepcopy(AUTH)
+        auth["tokens"]["extra"] = {"items": ["fixture-nested-old", None, 42, False], "plan": "pro"}
+        stored = []
+        options = dict(auth_mode="chatgpt", auth_json=json.dumps(auth), persist_auth=stored.append)
+        self.run_cli(mode="refresh", result=dict(RESULT, summary="No problems found"), **options)
+        self.assertIn("[Codex] status: thread.started", self.output)
+        self.assertIn("old [REDACTED]", self.output)
+        self.assertIn("new [REDACTED]", self.output)
+        self.assertNotIn("fixture-nested", self.output)
+        self.assertEqual(json.loads(stored[0])["tokens"]["extra"]["items"], ["fixture-nested-new", None, 42, False])
+        for token in ("fixture-nested-old", "fixture-nested-new"):
+            with self.assertRaisesRegex(ValueError, "contained credentials"):
+                self.run_cli(mode="refresh", result=dict(RESULT, summary=token), **options)
 
     def test_secret_write_failure_cannot_publish_a_successful_review(self):
         with self.assertRaisesRegex(RuntimeError, "write-back failed"):
